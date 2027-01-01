@@ -125,3 +125,104 @@ fn test_compact_script_operator_adjacency() {
         engine.compile(&compacted).unwrap_or_else(|e| panic!("compacted {:?} failed to recompile: {}", compacted, e));
     }
 }
+
+/// `Engine::compact_script` must carry the whole text of a raw string, the `$` of an escaped `\${`
+/// in a back-tick string, and the line break right after a back-tick. All were dropped, so the
+/// compacted form meant something else or did not compile.
+#[test]
+fn test_compact_script_keeps_string_text() {
+    let engine = Engine::new();
+
+    for (source, expected) in [
+        (r##"let a = #"x "y" \n z"#; a"##, r#"x "y" \n z"#),
+        (r###"let a = ##"x "# y"##; a"###, r##"x "# y"##),
+        (r##"let a = #""#; a"##, ""),
+        (r##"let a = #"""#; a"##, r#"""#),
+        ("let a = #\"one\n  two\"#; a", "one\n  two"),
+        (r"let a = `x \${1} y`; a", "x ${1} y"),
+        ("let a = `x ${1 + 1} y`; a", "x 2 y"),
+        // The first line break after the back-tick is not part of the text, the second is.
+        ("let a = `\n\nx`; a", "\nx"),
+        ("let a = `\nx ${\n1 + 1}\n\ny`; a", "x 2\n\ny"),
+    ] {
+        assert_eq!(engine.eval::<String>(source).unwrap(), expected, "source {:?}", source);
+
+        let compacted = engine.compact_script(source).unwrap();
+        assert_eq!(engine.eval::<String>(&compacted).unwrap(), expected, "compacted {:?}", compacted);
+
+        let compacted = engine.compact_script_keep_lines(source).unwrap();
+        assert_eq!(engine.eval::<String>(&compacted).unwrap(), expected, "compacted {:?}", compacted);
+    }
+}
+
+/// `Engine::compact_script_keep_lines` leaves every token on the line it has in the source.
+#[cfg(not(feature = "no_position"))]
+#[test]
+fn test_compact_script_keep_lines() {
+    let engine = Engine::new();
+
+    let source = "
+        // a comment
+        let a = 1;   /* a block
+        comment */ let b = -2;
+
+        let c = `first
+            second ${ a +
+
+                b } third
+            fourth`;
+        let d = \"joined \\
+                 up\"; let e = 1 <
+            -1;
+        //
+        if a == 1 {
+            a += 1;
+        }
+        missing";
+
+    let compacted = engine.compact_script_keep_lines(source).unwrap();
+
+    assert!(compacted.len() < source.len());
+    assert!(!compacted.contains("//") && !compacted.contains("/*"), "{:?}", compacted);
+
+    // The same text at the same lines.
+    let lines: Vec<_> = compacted.split('\n').collect();
+    assert_eq!(lines.len(), source.split('\n').count(), "{:?}", compacted);
+    for (text, line) in [("let a=1;", 3), ("let b=-2;", 4), ("let c=", 6), ("let d=", 11), ("-1;", 13), ("a+=1;", 16), ("missing", 18)] {
+        assert!(lines[line - 1].contains(text), "line {} has no {:?}: {:?}", line, text, compacted);
+    }
+
+    // Doing it twice changes nothing.
+    assert_eq!(engine.compact_script_keep_lines(&compacted).unwrap(), compacted);
+
+    // An error names the line of the source.
+    for script in [source, &compacted] {
+        assert_eq!(engine.run(script).unwrap_err().position().line(), Some(18), "{:?}", script);
+    }
+
+    // Plain compacting is not affected.
+    assert_eq!(engine.compact_script("let a = 1;\n\nlet b = 2;").unwrap(), "let a=1;let b=2;");
+}
+
+/// `Engine::compact_script` must remove doc-comments too. They were kept without their line break,
+/// so a `///` comment took all the code after it.
+#[cfg(not(feature = "no_function"))]
+#[test]
+fn test_compact_script_removes_doc_comments() {
+    let engine = Engine::new();
+
+    let source = "
+        /// Adds one.
+        fn foo(x) { x + 1 }
+
+        /** Adds
+            two. */
+        fn bar(x) { x + 2 }
+        foo(40) + bar(-1)";
+
+    assert_eq!(engine.eval::<INT>(source).unwrap(), 42);
+    for compacted in [engine.compact_script(source).unwrap(), engine.compact_script_keep_lines(source).unwrap()] {
+        assert!(!compacted.contains("Adds"), "{:?}", compacted);
+        assert_eq!(engine.eval::<INT>(&compacted).unwrap(), 42, "{:?}", compacted);
+    }
+}

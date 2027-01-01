@@ -33,6 +33,10 @@ pub struct TokenizerControlBlock {
     ///
     /// Set to `Some` in order to collect a compressed script.
     pub compressed: Option<String>,
+    /// Current line in the compressed script (if lines are to be kept).
+    ///
+    /// Set to `Some(1)` in order to keep every token on its line in the compressed script.
+    pub compressed_line: Option<usize>,
 }
 
 impl TokenizerControlBlock {
@@ -47,6 +51,7 @@ impl TokenizerControlBlock {
             #[cfg(feature = "metadata")]
             global_comments: String::new(),
             compressed: None,
+            compressed_line: None,
         }
     }
 }
@@ -1294,6 +1299,10 @@ pub fn parse_raw_string_literal(
     while let Some(next_char) = stream.get_next() {
         pos.advance();
 
+        if let Some(ref mut last) = state.last_token {
+            last.push(next_char);
+        }
+
         match (next_char, &mut seen_hashes) {
             // Begin attempt to close string
             ('"', None) => seen_hashes = Some(0),
@@ -1445,6 +1454,9 @@ pub fn parse_string_literal(
                     stream.get_next();
                     if stream.peek_next() == Some('{') {
                         next_char = '$';
+                        if let Some(ref mut last) = state.last_token {
+                            last.push('$');
+                        }
                     } else {
                         stream.unget('$');
                     }
@@ -1957,6 +1969,8 @@ fn get_next_token_inner(
             // ` - string literal
             ('`', ..) => {
                 // Start from the next line if at the end of line
+                let skipped_line_break = matches!(stream.peek_next(), Some('\r' | '\n'));
+
                 match stream.peek_next() {
                     // `\r - start from next line
                     Some('\r') => {
@@ -1975,7 +1989,16 @@ fn get_next_token_inner(
                     _ => (),
                 }
 
-                return parse_string_literal(stream, state, pos, c, true, false, true).map_or_else(
+                let result = parse_string_literal(stream, state, pos, c, true, false, true);
+
+                // The skipped line break is not part of the text, but it is part of the syntax
+                if skipped_line_break {
+                    if let Some(ref mut last) = state.last_token {
+                        last.insert(1, '\n');
+                    }
+                }
+
+                return result.map_or_else(
                     |(err, err_pos)| (Token::LexError(err.into()), err_pos),
                     |(result, interpolated, ..)| {
                         if interpolated {
@@ -2726,6 +2749,11 @@ impl Iterator for TokenIterator<'_> {
                     if let Some(ref mut compressed) = control.compressed {
                         compressed.push(ch);
                     }
+                    if ch == '\n' {
+                        if let Some(ref mut line) = control.compressed_line {
+                            *line += 1;
+                        }
+                    }
                 }
                 return Some((Token::UnprocessedRawChar(ch), pos));
             }
@@ -2822,10 +2850,12 @@ impl Iterator for TokenIterator<'_> {
         if compress_script {
             let control = &mut *self.state.tokenizer_control.borrow_mut();
 
-            if token != Token::EOF {
+            // Comments, including doc-comments, are left out
+            if !matches!(token, Token::EOF | Token::Comment(..)) {
                 if let Some(ref mut compressed) = control.compressed {
                     use std::fmt::Write;
 
+                    let old_len = compressed.len();
                     let last_token = self.state.last_token.as_ref().unwrap();
                     let mut buf = SmartString::new_const();
 
@@ -2840,6 +2870,13 @@ impl Iterator for TokenIterator<'_> {
                         *compressed += &last_token[1..];
                     } else {
                         buf = last_token.clone();
+                    }
+
+                    // Bring the token to the line it has in the input script
+                    if let (false, Some(line), Some(target)) =
+                        (buf.is_empty(), control.compressed_line, pos.line())
+                    {
+                        compressed.extend(repeat('\n').take(target.saturating_sub(line)));
                     }
 
                     if !buf.is_empty() && !compressed.is_empty() {
@@ -2876,6 +2913,10 @@ impl Iterator for TokenIterator<'_> {
                     }
 
                     *compressed += &buf;
+
+                    if let Some(ref mut line) = control.compressed_line {
+                        *line += compressed[old_len..].matches('\n').count();
+                    }
                 }
             }
         }

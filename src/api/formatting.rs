@@ -258,10 +258,31 @@ impl Engine {
     /// optimization on the input script.
     #[inline]
     pub fn compact_script(&self, script: impl AsRef<str>) -> ParseResult<String> {
+        self.compact_script_raw(script, false)
+    }
+
+    /// Compact a script like [`compact_script`][Self::compact_script], but keep every token on the
+    /// line it has in the input script.
+    ///
+    /// An error in the output script therefore has the same line number as in the input script.
+    /// Positions within a line are not preserved.
+    ///
+    /// Under `no_position` tokens carry no lines, and the output is that of
+    /// [`compact_script`][Self::compact_script].
+    #[inline]
+    pub fn compact_script_keep_lines(&self, script: impl AsRef<str>) -> ParseResult<String> {
+        self.compact_script_raw(script, true)
+    }
+
+    fn compact_script_raw(&self, script: impl AsRef<str>, keep_lines: bool) -> ParseResult<String> {
         let scripts = [script];
         let (mut stream, tc) = self.lex(&scripts);
 
-        tc.borrow_mut().compressed = Some(String::new());
+        {
+            let control = &mut *tc.borrow_mut();
+            control.compressed = Some(String::new());
+            control.compressed_line = keep_lines.then(|| 1);
+        }
         stream.state.last_token = Some(SmartString::new_const());
 
         let input = &mut stream.peekable();
